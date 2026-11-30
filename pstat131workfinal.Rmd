@@ -1,0 +1,1257 @@
+---
+title: "Predicting Probability of Parking Availability in Isla Vista"
+subtitle: "PSTAT 131 Final Project"
+author: "Erica Paschke"
+date: "2026-02-20"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Introduction
+
+The aim of this project is to build a machine learning model that predicts the probability of parking availability in Isla Vista, the home of UCSB, given a combination of temporal predictors including time of day, day of the week, month, and location (street).
+
+To create this model, I used data provided by the Isla Vista Community Services District in partnership with consulting firm Dixon Resources Unlimited.
+
+## Motivation
+
+Nobody likes parking. Actually, to reword that-nobody likes looking for parking. And in Isla Vista, you may find yourself doing this often, wasting time with no end (an open spot) in sight. Isla Vista’s high density and limited parking supply make availability both scarce and unpredictable, especially the closer you get to UCSB and during peak hours.
+
+From my own experience living in Isla Vista, this has often felt like an almost impossible situation. While the most straightforward way to improve parking availability would be to reduce the number of cars, this behavior change takes time, and at the moment most people living there still need one. Although Isla Vista is small and very walkable at first, over time it can begin to feel limiting both practically and socially. Traveling outside of IV becomes necessary for more affordable groceries, a wider range of job opportunities, pharmacies, and other essential services, and it can start to feel claustrophobic. This all leads to, for many, a car being a necessity. This is coupled by public transportation also being not that reliable, and Santa Barbara’s car-dependent layout making walking to many destinations unrealistic. At the same time, expanding parking infrastructure is difficult due to space constraints and the area’s low-rise development.
+
+Given these constraints, this project aims to at least give a little light to the situation by helping predict when and where parking is more likely to be available, reducing the time spent searching and making the process a little less frustrating.
+
+To illustrate this before we move on with the report, here is a heatmap of average parking availability taken from the Isla Vista Community Services District website (source below) which uses the same data I use in my project:
+
+```{r ivmap, echo=FALSE, out.width="90%", fig.align="center"}
+knitr::include_graphics("images/ivmap.png")
+```
+
+As you can see... there is not much parking
+
+## Data Description
+
+The data used in this project was collected as part of a parking study conducted in Isla Vista by Dixon Resources Unlimited in partnership with the Isla Vista Community Services District. I was privately sent the data set but got approval to put it in the folder where this project is, but not on this report due to that only being possible by adding a link. Data collection was carried out by a car driving a pre-determined route through Isla Vista using license plate recognition (LPR) cameras. Each observation corresponds to a specific block face at a particular point in time, with the timestamp indicating when parking conditions were recorded. The timestamp given reflects the exact moment when the first license plate was detected on that block face, serving as a standardized reference for when conditions were observed.
+
+Data was collected from April 2023 to March 2024, with one weekday and one weekend day per month (specifically Tuesdays, Thursdays, and Saturdays), allowing the dataset to capture variation in parking conditions across both weekdays and weekends. In total, the dataset includes 18,436 observations and five core variables: location (street/block face), timestamp, number of observed vehicles, curbside capacity, and spatial geometry (WKT). From the timestamp, additional temporal variables such as time of day, day of the week, and month are derived for analysis.
+
+Together, these variables allow for the analysis of patterns in parking conditions over time and space and create the foundation for constructing a measure of parking availability for modeling.
+
+## Project Outline
+
+Now that we have a better understanding of the dataset and its structure, I am going to outline how this project will approach modeling parking availability in Isla Vista. The goal is to build a binary classification model that estimates the probability of finding available parking based on time and location.
+
+I will start by cleaning the data and building an occupancy rate from the observed number of vehicles and the curbside capacity, capped at 1. Then, from the timestamp of the observation I will pull out the time of day, day of the week, and month.
+
+I will then look deeper into the data to see how parking conditions vary across locations and time periods and which predictors seem to matter off the bat.
+
+After having this understanding, I will start to build the model. I will first split the data into training and testing sets and set up cross-validation on the training set. I will then fit three different models to see which performs best: logistic regression, a decision tree, and a random forest. These will be compared based on ROC AUC and accuracy, then the best one will be selected. That final model will then be evaluated on the testing data to assess how well it generalizes.
+
+Finally, I will interpret the results to understand which factors are most influential in parking availability and what these findings mean. Let's see where we will get that parking spot!
+
+# Exploring the Data
+
+## Loading the Data
+
+The original dataset was provided as an Excel file. For ease of use in R, it was exported to a CSV file (`parking_data.csv`) and stored in the project directory before being loaded into R.
+
+```{r}
+# loading the data
+parking_data <- read.csv("parking_data.csv", stringsAsFactors = FALSE)
+dim(parking_data)
+nrow(parking_data)
+ncol(parking_data)
+head(parking_data)
+```
+
+The dataset contains 18,436 observations of parking activity by street segment and time. There are 5 variables: the street where the observation was recorded (`street`), the time it was recorded (`timestamp`), the number of observed vehicles (`observed_plates`), the estimated number of legal parking spaces (`curbside_inventory`), and the spatial geometry of the block face (`WKT`).
+
+Data was collected on selected days and times rather than continuously, and observations were recorded sequentially across locations as a vehicle traveled a fixed route. As a result, timestamps reflect when each street segment was observed rather than a simultaneous snapshot.
+
+## Missing Data and Invalid Values
+
+We examine the dataset for missing values and invalid observations to ensure the dataset is clean and suitable for analysis.
+
+```{r}
+# Count missing values in each variable
+colSums(is.na(parking_data))
+
+# Total number of missing values in the dataset
+sum(is.na(parking_data))
+
+# Count observations with zero curbside inventory
+sum(parking_data$curbside_inventory == 0)
+```
+
+The dataset does not contain any missing values across variables. However, 216 observations have a curbside inventory value of zero. Since the occupancy rate cannot be computed when the number of legal parking spaces is zero, these observations are treated as invalid and will be removed in a following step.
+
+## Creating an Occupancy Rate Variable
+
+To measure parking demand relative to capacity, an occupancy rate variable was defined as the ratio of observed vehicles to legal parking spaces.
+
+$$
+occupancy\ rate = \frac{observed\ vehicles}{legal\ parking\ spaces}
+$$
+
+```{r}
+parking_data$occupancy_rate <- parking_data$observed_plates / parking_data$curbside_inventory
+```
+
+We then remove observations where the occupancy rate cannot be computed and adjust values to ensure they fall within a valid range.
+
+## Removing Invalid Observations
+
+Some observations were found to have a curbside inventory value of zero, meaning there were no legal parking spaces recorded. Because occupancy rate cannot be computed in these cases, those observations were removed.
+
+Additionally, some occupancy values exceeded 1 when the number of observed vehicles surpassed the estimated legal capacity. The existence of these values likely reflects Isla Vista's known overflow and informal parking beyond designated capacity. Because the goal of this analysis is to model parking availability (rather than the degree of overflow), occupancy rates were capped at 1.
+
+```{r}
+# Remove invalid observations (zero inventory)
+parking_data <- parking_data[parking_data$curbside_inventory > 0, ]
+
+# Create occupancy rate and cap at 1
+parking_data$occupancy_rate <- parking_data$observed_plates / parking_data$curbside_inventory
+parking_data$occupancy_rate <- pmin(parking_data$occupancy_rate, 1)
+
+summary(parking_data$occupancy_rate)
+```
+
+A total of 216 observations with zero curbside inventory were removed.
+
+## Creating Time-Based Predictors
+
+Additional predictors were created from the timestamp variable to capture temporal patterns in parking demand: `hour`, `day_of_week`, and `month`. These predictors allow the model to capture systematic variations in parking demand across different times of day and days of the week, key to predicting parking. Together, these three serve as the key temporal predictors in modeling expected occupancy patterns. A binary weekend indicator is also created in the code below, but it is not used by the model here, and is discussed in the update section at the end of this report.
+
+```{r message=FALSE}
+library(lubridate)
+
+parking_data$timestamp <- as.POSIXct(parking_data$timestamp)
+
+parking_data$hour <- factor(hour(parking_data$timestamp))
+parking_data$day_of_week <- wday(parking_data$timestamp, label = TRUE)
+parking_data$month <- month(parking_data$timestamp, label = TRUE)
+parking_data$weekend <- parking_data$day_of_week %in% c("Sat", "Sun")
+
+head(parking_data[, c("hour", "day_of_week", "month", "weekend")])
+```
+
+Time was aggregated to the hour level to capture broad temporal trends while reducing noise from minute-level variation, providing a more stable representation of overall parking patterns.
+
+## Tidying the Street Predictor
+
+The original `street` variable in the dataset serves to represent a singular block face segment. It is formatted as combinations of three street names (ex:, “A-B-C_DIRECTION”), where the middle street ("B") corresponds to the primary street of interest, and the others define the boundaries of the segment ("A" and "C"). While this level of detail is useful for data collection, it leads to a very large number of unique categories, which makes modeling a lot harder to interpret and therefore less efficient.
+
+To address this, I transformed the street variable into a more meaningful, easier to understand representation by separating each segment into a block identifier and a primary street name. I represented the street segments this way because not only is it more clear but it is also common in Isla Vista to refer to a location by its block + street combination. To do this, I manually constructed a lookup table to map each original street segment to a simplified format of the form:
+
+*block number + primary street name* (ex: "PICASSO RD-PICASSO RD-EMBARCADERO DEL MAR_NORTH" becoming instead “65 PICASSO RD”)
+
+One limitation I came across while doing this is that the long cross streets separating the blocks would not be able to have their location meaningfully interpreted if I transformed them like this because they span across so many blocks instead of being a smaller interval. For these (specifically where the middle street interval was Camino Corto, Camino Pescadero, Camino del Sur, Camino Lindo, Embarcadero Del Mar, Embarcadero Del Norte), I added a note after to clarify their bounds.
+
+ex: "EL GRECO RD-CAMINO PESCADERO-PICASSO RD_EAST" becoming "65 CAMINO PESCADERO (between EL GRECO RD and PICASSO RD, EAST)"
+
+```{r message=FALSE, warning=FALSE}
+library(readxl)
+library(dplyr)
+library(tidyr)
+library(stringr)
+
+# read the lookup spreadsheet
+lookup_raw <- read_excel("Street Lookup Table.xlsx", col_names = FALSE)
+
+# turn the paired columns into one long 2-column lookup table
+lookup_table <- bind_rows(
+  lapply(seq(1, ncol(lookup_raw), by = 2), function(i) {
+    tibble(
+      street = lookup_raw[[i]],
+      street_new = lookup_raw[[i + 1]]
+    )
+  })
+) %>%
+  filter(!is.na(street), !is.na(street_new)) %>%
+  mutate(
+    street = str_trim(street),
+    street_new = str_trim(street_new)
+  ) %>%
+  distinct()
+
+# join onto the parking data
+parking_data <- parking_data %>%
+  mutate(street = str_trim(street)) %>%
+  left_join(lookup_table, by = "street")
+```
+
+So now our street observations look much cleaner:
+
+```{r}
+parking_data %>%
+  select(street, street_new) %>%
+  tail(10)
+```
+
+I then checked if all the street values in parking_data properly joined with my lookup table values and found there were three locations that did not:
+
+```{r}
+parking_data %>%
+  filter(is.na(street_new)) %>%
+  distinct(street) %>%
+  arrange(street)
+```
+
+These three locations were not included in the recoding lookup table because they are located on or east of the UCSB campus, outside the geographic focus of this project. Since the goal of this analysis is to model parking availability in Isla Vista, observations from these locations were removed from the dataset.
+
+```{r}
+parking_data <- parking_data %>%
+  filter(!is.na(street_new))
+parking_data <- parking_data %>%
+  mutate(street = street_new) %>%
+  select(-street_new)
+```
+
+Finally, I verified that all remaining observations had been successfully matched to the lookup table.
+
+```{r}
+sum(is.na(parking_data$street))
+```
+
+Returned 0 non joined values. Yay!
+
+## Dropping Non-Informative Predictors
+
+```{r}
+parking_data$timestamp <- NULL
+parking_data$WKT <- NULL
+```
+
+Finally, we remove the `timestamp` and `WKT` variables. The `timestamp` variable is excluded because its information is fully captured by the time-based predictors we created, while `WKT` is removed because it contains geometric information that is not directly usable in the model.
+
+```{r}
+dim(parking_data)
+nrow(parking_data)
+ncol(parking_data)
+```
+
+After all of our alterations, we now have 18,163 observations and 8 variables! (Not all eight are used as predictors — `observed_plates` and `occupancy_rate` are excluded later to avoid leakage, since they determine the response.)
+
+## Summary of the Predictors
+
+Now our original predictors have been successfully altered and are ready to be used for modeling! Here is a description of each of them for reference:
+
+**Time-Based Predictors**
+
+-   `hour`: The hour of the day when the observation was recorded (0–23)
+
+-   `day_of_week`: The day of the week of the observation (Tuesday, Thursday, or Saturday)
+
+-   `month`: The month in which the observation was recorded
+
+-   `weekend`: Indicator for whether the observation occurred on a weekend (`TRUE` = weekend, `FALSE` = weekday). Created but not used as a predictor in this version of the model; see the update section at the end.
+
+**Parking Variables**
+
+-   `street`: The block + street where the parking observation was recorded
+
+-   `observed_plates`: The number of vehicles observed parked at that time
+
+-   `curbside_inventory`: The total number of legal parking spaces available
+
+-   `occupancy_rate`: The proportion of occupied parking spaces
+
+## Visual EDA
+
+To better understand patterns in parking demand, several exploratory plots were created. These visualizations help identify how parking occupancy varies by time of day, day of week, and street segment.
+
+The dataset contains approximately 18,163 observations of parking occupancy across different times and locations. However, the number of observations varies across hours, reflecting the sequential nature of data collection.
+
+## Parking Occupancy by Hour
+
+### Distribution of Occupancy by Hour (Boxplot)
+
+```{r message=FALSE, warning=FALSE}
+library(ggplot2)
+
+ggplot(parking_data, aes(x = hour, y = occupancy_rate)) +
+  geom_boxplot() +
+  labs(
+    title = "Parking Occupancy by Hour of Day",
+    x = "Hour of Day",
+    y = "Occupancy Rate"
+  ) +
+  theme_minimal()
+```
+
+Parking occupancy remains relatively high throughout the day, but there are several notable periods of especially high demand. These are the early morning hours of 5–6 AM and the evening hours of 20–22, with median values at or near full capacity, meaning there is not much parking availability during these times.
+
+Occupancy decreases during the morning period (approximately 7–10 AM), where both mean and median values drop, suggesting increased availability. A moderate dip is also observed in the early afternoon (around 13–14), before occupancy rises again into the evening.
+
+It is also important to note that the number of observations changes significantly by the hour because of the sequential data collection process. This leads to hours with very low sample sizes being less reliable and therefore not heavily emphasized in interpretation.
+
+### Average Occupancy by Hour (line plot)
+
+```{r message=FALSE}
+library(dplyr)
+library(ggplot2)
+
+hour_summary <- parking_data %>%
+  group_by(hour) %>%
+  summarize(mean_occupancy = mean(occupancy_rate), .groups = "drop")
+
+ggplot(hour_summary, aes(x = as.numeric(as.character(hour)), y = mean_occupancy)) +
+  geom_line() +
+  geom_point() +
+  labs(
+    title = "Average Parking Occupancy by Hour of Day",
+    x = "Hour of Day",
+    y = "Average Occupancy Rate"
+  ) +
+  theme_minimal()
+```
+
+Average parking occupancy remains relatively high throughout the day, generally ranging between 0.7 and 0.9. Higher occupancy levels are observed in the early morning and evening hours, indicating periods of increased demand.
+
+A drop in occupancy appears during the morning (around 7–10 AM), with the lowest value at 9 AM. However, this is based on very few observations and is not considered reliable. Overall, occupancy shows moderate variation by hour, with consistently high demand across most of the day.
+
+## Parking Occupancy by Day of Week
+
+```{r}
+ggplot(parking_data, aes(x = day_of_week, y = occupancy_rate)) +
+  geom_boxplot() +
+  labs(
+    title = "Parking Occupancy by Day of Week",
+    x = "Day of Week",
+    y = "Occupancy Rate"
+  ) +
+  theme_minimal()
+```
+
+The dataset includes observations from Tuesday, Thursday, and Saturday, allowing comparison across selected weekdays and a weekend day.
+
+Average occupancy is highest on Thursday (mean = 0.827), followed by Saturday (0.795), and lowest on Tuesday (0.738). Median values show a similar pattern, with Thursday having the highest median occupancy (0.974), indicating consistently high usage.
+
+Additionally, Thursday and Saturday have higher first quartile values than Tuesday, suggesting that even lower occupancy levels on those days tend to be relatively high. However, these results should be interpreted as differences across sampled days rather than a complete weekly pattern.
+
+## Parking Occupancy by Month
+
+```{r message=FALSE}
+library(dplyr)
+library(knitr)
+
+parking_data$month <- factor(
+  parking_data$month,
+  levels = c("Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec")
+)
+
+month_summary <- parking_data %>%
+  group_by(month) %>%
+  summarize(
+    mean_occupancy = mean(occupancy_rate),
+    median_occupancy = median(occupancy_rate),
+    count = n(),
+    .groups = "drop"
+  )
+```
+
+```{r}
+library(ggplot2)
+
+ggplot(month_summary, aes(x = month, y = mean_occupancy, group = 1)) +
+  geom_line() +
+  geom_point() +
+  labs(
+    title = "Average Parking Occupancy by Month",
+    x = "Month",
+    y = "Average Occupancy Rate"
+  ) +
+  theme_minimal()
+```
+
+Parking occupancy varies across months, which suggests a seasonal pattern in parking demand. Average occupancy is highest in the spring and early summer months, particularly from April through June, where mean occupancy is close to 0.88 and median occupancy is at full capacity. Occupancy is also relatively high in February, March, September, October, and November.
+
+The only time occupancy is significantly lower is during July and December, with their mean and median values being much lower than most other months. This pattern is likely related to UCSB's academic calendar, because a lot of students go home for summer and winter breaks, especially these two months, so there are a lot fewer cars present, reducing parking demand. The hourly comparison's uneven sampling by hour led to unreliable times, but for months observations were relatively balanced, meaning this predictor's data is more reliable. Therefore, we can legitimately say there is good evidence to suggest that seasonality plays a meaningful role in parking demand.
+
+## Parking Occupancy by Street
+
+### Highest Occupancy Streets
+
+```{r}
+library(dplyr)
+library(ggplot2)
+
+street_summary <- parking_data %>%
+  group_by(street) %>%
+  summarize(
+    mean_occupancy = mean(occupancy_rate),
+    count = n(),
+    .groups = "drop"
+  ) %>%
+  filter(count >= 50)
+
+top_streets <- street_summary %>%
+  arrange(desc(mean_occupancy)) %>%
+  slice_head(n = 10)
+
+ggplot(top_streets, aes(x = reorder(street, mean_occupancy), y = mean_occupancy)) +
+  geom_col() +
+  coord_flip() +
+  labs(
+    title = "Top 10 Highest Occupancy Streets",
+    x = "Street",
+    y = "Average Occupancy Rate"
+  ) +
+  theme_minimal()
+```
+
+Parking occupancy varies substantially across street segments, indicating that location plays an important role in parking demand. The streets with the highest average occupancy are shown above, with 66 Del Playa being almost always at completely full capacity. This is not surprising because 66 DP is one of the most sought out locations to live, being next to the beach and in the middle of IV. Some houses here even have 20+ people, therefore more cars are likely in this area due to more cars likely being used.
+
+### Lowest Occupancy Streets
+
+```{r}
+bottom_streets <- street_summary %>%
+  arrange(mean_occupancy) %>%
+  slice_head(n = 10)
+
+ggplot(bottom_streets, aes(x = reorder(street, -mean_occupancy), y = mean_occupancy)) +
+  geom_col() +
+  coord_flip() +
+  labs(
+    title = "Top 10 Lowest Occupancy Streets",
+    x = "Street",
+    y = "Average Occupancy Rate"
+  ) +
+  theme_minimal()
+```
+
+In contrast, other streets exhibit noticeably lower average occupancy, indicating greater parking availability in those locations. To ensure reliable comparisons, the analysis focuses on street segments with a sufficient number of observations, since some locations have relatively few data points. Overall, these patterns suggest that street-level differences are a key factor in predicting parking availability.
+
+### Variable Correlation Heatmap
+
+```{r}
+library(corrplot)
+
+num_data <- parking_data %>%
+  select(where(is.numeric))
+
+cor_matrix <- cor(num_data, use = "complete.obs")
+
+corrplot(cor_matrix, method = "color", type = "upper", tl.cex = 0.8)
+```
+
+There is a strong relationship between the number of observed vehicles and curbside inventory, as larger street segments naturally accommodate more cars. Observed vehicles also show a moderate positive relationship with occupancy rate. However, curbside inventory has little to no relationship with occupancy rate, suggesting that parking demand- not just supply- drives how full a street becomes.
+
+# Setting Up the Models
+
+Now that we have a better understanding of how key variables relate to parking demand, we can move on to building predictive models. This project is considered to be a classification problem because the response variable indicates whether parking is available or not. However, the primary goal is not just to assign a yes/no label, but from this to estimate the probability that a parking space is available given a set of predictors such as time, location, and parking supply.
+
+To do this a model will be created. The first step in this is to split the data into training and testing sets. A preprocessing recipe will then be created using the training data, and cross-validation will be established to evaluate model performance in a more reliable way before testing the final model on unseen data.
+
+## Train/Test Split
+
+Before fitting any models, the data must first be divided into training and testing sets. The training set will be used to fit and compare the models, while the testing set will be held aside until the very end to assess how well the final model generalizes to new data. I use a random split so that 75% of the observations are assigned to the training set and 25% to the testing set. Because the response variable is binary, I stratify on parking availability so that the proportion of available versus unavailable observations remains similar in both datasets. A seed is also set to ensure that the split is reproducible.
+
+```{r message=FALSE, warning=FALSE}
+library(tidymodels)
+library(dplyr)
+tidymodels::tidymodels_prefer()
+
+# create binary response variable
+parking_data <- parking_data %>%
+  mutate(
+    parking_available = factor(
+      ifelse(occupancy_rate < 0.9, "yes", "no"),
+      levels = c("no", "yes")
+    )
+  )
+
+set.seed(131)
+
+parking_split <- initial_split(
+  parking_data,
+  prop = 0.75,
+  strata = parking_available
+)
+
+parking_train <- training(parking_split)
+parking_test  <- testing(parking_split)
+```
+
+Dimensions of our parking training set:
+
+```{r}
+dim(parking_train)
+```
+
+Dimensions of our parking testing set:
+
+```{r}
+dim(parking_test)
+```
+
+Parking availability is defined as an occupancy rate below 0.90. This might seem like a very generous cutoff, because a block of 20 spaces will only count as available when three are free. But this is the point because Isla Vista runs at or beyond capacity the majority of the time, so even only finding three free spots on a block would often be a best case, and realistic, scenario. A stricter cutoff would be measuring a condition that essentially never happens here.
+
+## Building the Recipe
+
+Next, a preprocessing recipe is created using only the training data. The response variable is `parking_available`, and the predictors are chosen to reflect the information that would realistically be known in advance when trying to predict parking availability. These include time-based variables, location, and curbside inventory.
+
+Variables such as `occupancy_rate` and `observed_plates` are not included as predictors because they directly determine or strongly overlap with the response, which would introduce data leakage and artificially inflate model performance. Since some predictors are categorical, dummy variables are created so that the models can use them appropriately.
+
+```{r}
+parking_recipe <- recipe(
+  parking_available ~ hour + day_of_week + month + street + curbside_inventory,
+  data = parking_train
+) %>%
+  step_other(street, threshold = 0.01) %>%
+  step_dummy(all_nominal_predictors())
+
+# to inspect the recipe
+
+parking_recipe
+```
+
+## K-Fold Cross Validation
+
+To compare models fairly and reduce dependence on a single training split, I use 5-fold cross-validation on the training set. This means the training data is divided into five parts, and each part takes a turn serving as a validation fold while the remaining folds are used for fitting the model. Stratification is again applied to preserve the class balance of parking availability across folds.
+
+```{r}
+set.seed(131)
+
+parking_folds <- vfold_cv(
+  parking_train,
+  v = 5,
+  strata = parking_available
+)
+
+parking_folds
+```
+
+# Building Prediction Models
+
+With the data properly split and preprocessed, we can now begin building predictive models. The goal of this section is to fit several classification models that estimate the probability that a parking space is available. Multiple models are considered to compare performance and determine which approach best captures the relationship between time, location, and parking supply.
+
+## Performance Metric
+
+To evaluate model performance, I use both ROC AUC and accuracy. ROC AUC is especially important because of the project's goal to estimate the probability that parking is available. This is because it measures how well the model distinguishes between available and unavailable parking across all possible probability thresholds, making it more informative than accuracy alone.
+
+Accuracy is used as a secondary metric for interpretability because it reflects the proportion of correctly classified observations. However, it is more sensitive to the choice of classification threshold and may not fully capture model performance in probability-based settings.
+
+## Model Building Process
+
+Three classification models are fit and compared: logistic regression, a decision tree, and a random forest. Logistic regression serves as a baseline model due to its interpretability, while tree-based methods allow for more flexible relationships and interactions among predictors.
+
+Each model is trained using the same preprocessing recipe and evaluated using 5-fold cross-validation on the training data. This ensures that model comparisons are fair and not dependent on a single split of the data.
+
+The general steps of the modeling building process are as follows:
+
+### **1. Specify the model**
+
+We first define the model type, select the engine, and set the mode to `"classification"`.
+
+```{r}
+# Logistic Regression
+log_model <- logistic_reg() %>%
+  set_engine("glm") %>%
+  set_mode("classification")
+
+# Decision Tree
+tree_model <- decision_tree() %>%
+  set_engine("rpart") %>%
+  set_mode("classification")
+
+# Random Forest
+rf_model <- rand_forest(trees = 500) %>%
+  set_engine("ranger") %>%
+  set_mode("classification")
+```
+
+### **2. Create workflows**
+
+We then create a workflow for each model by combining the model with the preprocessing recipe.
+
+```{r}
+# Logistic Regression
+log_workflow <- workflow() %>%
+  add_model(log_model) %>%
+  add_recipe(parking_recipe)
+
+# Decision Tree
+tree_workflow <- workflow() %>%
+  add_model(tree_model) %>%
+  add_recipe(parking_recipe)
+
+# Random Forest
+rf_workflow <- workflow() %>%
+  add_model(rf_model) %>%
+  add_recipe(parking_recipe)
+```
+
+### **3. Fit models using cross-validation**
+
+Each model is trained using cross-validation to evaluate performance on unseen data.
+
+```{r}
+set.seed(131)
+
+# Logistic Regression
+log_res <- fit_resamples(
+  log_workflow,
+  resamples = parking_folds,
+  metrics = metric_set(roc_auc, accuracy),
+  control = control_resamples(save_pred = TRUE)
+)
+
+# Decision Tree
+
+tree_res <- fit_resamples(
+  tree_workflow,
+  resamples = parking_folds,
+  metrics = metric_set(roc_auc, accuracy),
+  control = control_resamples(save_pred = TRUE)
+)
+
+# Random Forest
+
+rf_res <- fit_resamples(
+  rf_workflow,
+  resamples = parking_folds,
+  metrics = metric_set(roc_auc, accuracy),
+  control = control_resamples(save_pred = TRUE)
+)
+```
+
+### **4. Collect model performance metrics**
+
+We extract ROC AUC and accuracy for each model.
+
+```{r}
+collect_metrics(log_res)
+collect_metrics(tree_res)
+collect_metrics(rf_res)
+```
+
+### **5. Model comparison**
+
+The models are compared based on their cross-validation performance. The model with the highest ROC AUC is selected as the final model.
+
+# Model Results
+
+Since our dataset contains a moderate number of observations, model training and evaluation were computationally manageable. All models have now been fit using cross-validation, and their performance metrics have been collected for comparison. We now analyze how each model performs in predicting parking availability.
+
+## Visualizing Results
+
+To compare model performance, we focus on two key metrics: ROC AUC and accuracy. ROC AUC measures how well a model distinguishes between available and unavailable parking, while accuracy measures the proportion of correct predictions. Here is how it is distributed/visualized throughout our three models;
+
+### **Logistic Regression**
+
+Logistic regression serves as a baseline model for this classification task. It assumes a linear relationship between the predictors and the log-odds of parking availability.
+
+```{r}
+collect_metrics(log_res)
+```
+
+The logistic regression model achieves moderate performance, with a ROC AUC indicating a reasonable ability to distinguish between available and unavailable parking. However, its linear structure limits its ability to capture more complex relationships in the data.
+
+**ROC Curve**
+
+```{r}
+log_preds <- collect_predictions(log_res)
+
+log_preds %>%
+  roc_curve(truth = parking_available, .pred_yes, event_level = "second") %>%
+  ggplot(aes(x = 1 - specificity, y = sensitivity)) +
+  geom_path() +
+  geom_abline(lty = 2) +
+  labs(
+    title = "ROC Curve: Logistic Regression",
+    x = "1 - Specificity",
+    y = "Sensitivity"
+  ) +
+  theme_minimal()
+```
+
+Its ROC curve shows that the logistic regression model performs better than random guessing, as the curve lies above the diagonal reference line. The model demonstrates moderate predictive ability, with a reasonable trade-off between sensitivity and specificity across different thresholds.
+
+### Decision Tree
+
+Decision trees model non-linear relationships by splitting the data based on feature values. This allows them to capture more complex patterns compared to logistic regression.
+
+```{r}
+collect_metrics(tree_res)
+```
+
+The decision tree model achieves an accuracy of approximately 0.686 and a ROC AUC of about 0.691, indicating relatively weak to moderate predictive performance. Compared to logistic regression, the decision tree performs worse, suggesting that a single tree may not capture the underlying patterns in parking availability as effectively. This may be due to the model’s tendency to overfit or its limited ability to generalize from the data.
+
+**ROC Curve**
+
+```{r}
+tree_preds <- collect_predictions(tree_res)
+
+tree_preds %>%
+  roc_curve(truth = parking_available, .pred_yes, event_level = "second") %>%
+  ggplot(aes(x = 1 - specificity, y = sensitivity)) +
+  geom_path() +
+  geom_abline(lty = 2) +
+  labs(
+    title = "ROC Curve: Decision Tree",
+    x = "1 - Specificity",
+    y = "Sensitivity"
+  ) +
+  theme_minimal()
+```
+
+The ROC curve shows that the decision tree model performs better than random guessing, but worse than logistic regression. The curve lies closer to the diagonal, indicating weaker ability to distinguish between available and unavailable parking.
+
+### Random Forest
+
+Random forests improve upon decision trees by combining multiple trees, reducing overfitting and improving predictive performance.
+
+```{r}
+collect_metrics(rf_res)
+```
+
+The random forest model achieves an accuracy of approximately 0.72 and a ROC AUC of about 0.80, indicating strong predictive performance. The higher ROC AUC suggests that the model has a strong ability to distinguish between available and unavailable parking. Compared to both logistic regression and the decision tree, the random forest shows clear improvement in classification performance.
+
+**ROC Curve**
+
+```{r}
+rf_preds <- collect_predictions(rf_res)
+
+rf_preds %>%
+  roc_curve(truth = parking_available, .pred_yes, event_level = "second") %>%
+  ggplot(aes(x = 1 - specificity, y = sensitivity)) +
+  geom_path() +
+  geom_abline(lty = 2) +
+  labs(
+    title = "ROC Curve: Random Forest",
+    x = "1 - Specificity",
+    y = "Sensitivity"
+  ) +
+  theme_minimal()
+```
+
+The ROC curve for the random forest lies furthest above the diagonal reference line, indicating the strongest classification performance among all models. Compared to both logistic regression and the decision tree, the random forest demonstrates superior ability to distinguish between parking availability classes.
+
+**Tuning plot**
+
+```{r rf-tuning, message=FALSE, warning=FALSE}
+rf_tune_model <- rand_forest(
+  mtry = tune(),
+  min_n = tune(),
+  trees = tune()
+) %>%
+  set_engine("ranger") %>%
+  set_mode("classification")
+
+rf_tune_workflow <- workflow() %>%
+  add_model(rf_tune_model) %>%
+  add_recipe(parking_recipe)
+
+if (file.exists("rf_tune_res.rds")) {
+  rf_tune_res <- readRDS("rf_tune_res.rds")
+} else {
+  rf_grid <- grid_regular(
+    mtry(range = c(1L, 5L)),
+    min_n(range = c(2L, 8L)),
+    trees(range = c(200L, 600L)),
+    levels = 4
+  )
+
+  set.seed(131)
+
+  rf_tune_res <- tune_grid(
+    rf_tune_workflow,
+    resamples = parking_folds,
+    grid = rf_grid,
+    metrics = metric_set(roc_auc, accuracy),
+    control = control_grid(save_pred = TRUE)
+  )
+
+  saveRDS(rf_tune_res, "rf_tune_res.rds")
+}
+
+rf_tune_metrics <- collect_metrics(rf_tune_res)
+
+rf_tune_metrics %>%
+  filter(.metric == "roc_auc") %>%
+  ggplot(aes(x = mtry, y = mean, color = factor(trees))) +
+  geom_line() +
+  geom_point() +
+  facet_wrap(~ min_n) +
+  labs(
+    title = "Random Forest Tuning Results",
+    x = "Number of Predictors Sampled at Each Split (mtry)",
+    y = "ROC AUC",
+    color = "# Trees"
+  ) +
+  theme_minimal()
+```
+
+The tuning results show that the random forest model’s performance varies slightly across different hyperparameter settings. As the number of predictors sampled at each split (mtry) increases, the ROC AUC generally improves, which indicates better model performance.
+
+The increase in number of trees also leads to small but consistent improvements in ROC AUC, with performance stabilizing at higher values. The minimum node size does not have much impact, as performance remains similar across different values.
+
+Overall, the best performance is seen to be achieved at higher values of mtry and a larger number of trees, suggesting that a more complex random forest model provides better predictive accuracy while keeping the outcome stable.
+
+## Comparing the Models
+
+### Model AUC's
+
+```{r}
+# combine results
+log_metrics <- collect_metrics(log_res) %>% mutate(model = "Logistic Regression")
+tree_metrics <- collect_metrics(tree_res) %>% mutate(model = "Decision Tree")
+rf_metrics <- collect_metrics(rf_res) %>% mutate(model = "Random Forest")
+
+all_metrics <- bind_rows(log_metrics, tree_metrics, rf_metrics)
+
+# ROC AUC plot
+all_metrics %>%
+  filter(.metric == "roc_auc") %>%
+  ggplot(aes(x = model, y = mean, fill = model)) +
+  geom_col() +
+  labs(title = "ROC AUC by Model", x = "Model", y = "ROC AUC") +
+  theme_minimal()
+```
+
+The random forest model achieved the highest ROC AUC (\~0.80), indicating the best ability to distinguish between classes. Logistic regression performed moderately well (\~0.75), while the decision tree had the lowest performance (\~0.69). These results suggest that the random forest is the most effective model for this task, likely due to its ability to capture more complex patterns in the data.
+
+### Model Accuracies
+
+```{r}
+# collect accuracy results for each model
+log_acc <- collect_metrics(log_res) %>%
+  filter(.metric == "accuracy") %>%
+  select(mean) %>%
+  pull()
+
+tree_acc <- collect_metrics(tree_res) %>%
+  filter(.metric == "accuracy") %>%
+  select(mean) %>%
+  pull()
+
+rf_acc <- collect_metrics(rf_res) %>%
+  filter(.metric == "accuracy") %>%
+  select(mean) %>%
+  pull()
+
+# make accuracy summary table
+model_accuracy_table <- tibble(
+  Model = c("Random Forest", "Logistic Regression", "Decision Tree"),
+  Accuracy = c(rf_acc, log_acc, tree_acc)
+) %>%
+  arrange(desc(Accuracy))
+
+knitr::kable(
+  model_accuracy_table,
+  digits = 3,
+  caption = "Cross-Validated Accuracy by Model"
+)
+```
+
+As we can see in our table, the random forest model achieves the highest accuracy (0.721), followed by logistic regression (0.694) and the decision tree (0.686). These results are consistent with the ROC AUC comparison, further supporting the random forest as the best-performing model!
+
+## Our Best Model (Random Forest!) and Results
+
+Our best overall model was the random forest, so the next step was to identify which specific tuning combination performed best. To do this, I examined the tuning results and selected the parameter combination with the highest cross-validated ROC AUC.
+
+```{r}
+# best tuned random forest settings based on ROC AUC
+show_best(rf_tune_res, metric = "roc_auc", n = 1)
+```
+
+The best-performing random forest used `mtry = 5`, `trees = 466`, and `min_n = 2`, with a mean cross-validated ROC AUC of about `0.793`.
+
+Two things about this selection need to be recognized.
+
+**The winning value sits on the edge of the grid.** The search ran `mtry` from 1 to 5 and chose 5, meaning the largest value tried. When the chosen best value doesn't lie inside the search space but instead on the boundary, this signifies that the grid was likely too narrow and the real optimum may actually lie beyond it. The tuning plot above says the same thing in a different way by showing that ROC AUC is still rising at the right-hand edge instead of levelling off. This is revisited in the update section at the end.
+
+**The margin of victory is smaller than the noise.** The top three configurations are separated by less than 0.0005 in mean ROC AUC, while the standard error across folds is about 0.004, meaning roughly ten times larger. Choosing between them basically means that you are choosing between equivalent models.
+
+There is also a specific odd observation worth recording. Of the 64 configurations tried, 63 completed all five cross-validation folds but exactly one did not, its fold failing with an internal error. That one configuration is the one `select_best()` returns, so its mean comes from four folds while every competitor's comes from five. Requiring all five folds instead makes `min_n = 8` the winner. This doesn't change any of our conclusions because the differences are well inside the noise, but it does mean that the specific value of `min_n` reported here is an artifact of an incomplete resample rather than a meaningful finding.
+
+### Finalize and Fit Model
+
+```{r}
+# get best parameters
+best_rf_params <- select_best(rf_tune_res, metric = "roc_auc")
+
+# finalize workflow
+final_rf_workflow <- rf_tune_workflow %>%
+  finalize_workflow(best_rf_params)
+
+# fit on full training data
+final_rf_fit <- fit(final_rf_workflow, data = parking_train)
+```
+
+### Get Predictions on Test Set
+
+```{r}
+rf_test_preds <- predict(final_rf_fit, parking_test, type = "prob") %>%
+  bind_cols(predict(final_rf_fit, parking_test, type = "class")) %>%
+  bind_cols(parking_test %>% select(parking_available))
+```
+
+### Compute Test Metrics
+
+```{r}
+rf_test_preds %>%
+  accuracy(truth = parking_available, estimate = .pred_class)
+```
+
+**And for ROC AUC**
+
+```{r}
+rf_test_preds %>%
+  roc_auc(truth = parking_available, .pred_yes, event_level = "second")
+```
+
+After finalizing the best random forest model, I evaluated it on the test set to measure how well it generalized to unseen data. The final model achieved an accuracy of approximately 0.716 and a ROC AUC of about 0.796.
+
+These results suggest that the model performs reasonably well in distinguishing between available and unavailable parking. In particular, the ROC AUC indicates fairly strong classification ability, since it is well above 0.5 and close to 0.8.
+
+### ROC Curve on Test Set
+
+```{r}
+rf_test_preds %>%
+  roc_curve(truth = parking_available, .pred_yes, event_level = "second") %>%
+  ggplot(aes(x = 1 - specificity, y = sensitivity)) +
+  geom_path() +
+  geom_abline(lty = 2) +
+  labs(
+    title = "ROC Curve: Final Random Forest Model",
+    x = "1 - Specificity",
+    y = "Sensitivity"
+  ) +
+  theme_minimal()
+```
+
+The ROC curve also supports this conclusion, as it lies substantially above the diagonal reference line. Overall, the finalized random forest model demonstrates good predictive performance on unseen data and appears to be the strongest model considered in this project.
+
+### Confusion Matrix Heat Map
+
+```{r}
+conf_mat(rf_test_preds, truth = parking_available, estimate = .pred_class) %>%
+  autoplot(type = "heatmap")
+```
+
+The confusion matrix shows that the random forest correctly classified many observations in both categories. In particular, it correctly identified 1,915 unavailable cases and 1,337 available cases.
+
+There are still some errors, with 860 false negatives and 430 false positives, indicating that the model performs better at identifying unavailable parking than available parking. This likely reflects the class imbalance in the dataset, where unavailable parking occurs more frequently. Overall, this supports the earlier results: the random forest performs reasonably well, but it is still not perfect.
+
+### Variable Importance in the Best Model
+
+Now that the random forest has been identified as the best-performing model, it is helpful to examine which predictors were most important in determining parking availability. Unlike logistic regression, random forests do not use coefficients. Instead, variable importance measures how much each predictor contributes to improving prediction accuracy across the trees in the forest.
+
+Below, I display the variable importance values for the finalized random forest model and then visualize them with a bar plot.
+
+```{r}
+# best tuning parameters
+best_rf_params <- select_best(rf_tune_res, metric = "roc_auc")
+
+# random forest model WITH importance
+rf_vi_model <- rand_forest(
+  mtry  = best_rf_params$mtry,
+  min_n = best_rf_params$min_n,
+  trees = best_rf_params$trees
+) %>%
+  set_engine("ranger", importance = "impurity") %>%
+  set_mode("classification")
+
+rf_vi_workflow <- workflow() %>%
+  add_model(rf_vi_model) %>%
+  add_recipe(parking_recipe)
+
+rf_vi_fit <- fit(rf_vi_workflow, data = parking_train)
+```
+
+```{r}
+rf_engine <- extract_fit_engine(rf_vi_fit)
+
+rf_importance <- vip::vi(rf_engine)
+
+rf_importance
+```
+
+```{r rf-impurity-plot, warning=FALSE}
+rf_importance %>%
+  slice_max(order_by = Importance, n = 15) %>%
+  mutate(
+    Variable = case_when(
+      grepl("^month_", Variable) ~ month.abb[as.numeric(sub("month_", "", Variable))],
+      grepl("^hour_X", Variable) ~ paste0(as.numeric(sub("hour_X", "", Variable)), ":00"),
+      TRUE ~ Variable
+    ),
+    Variable = reorder(Variable, Importance)
+  ) %>%
+  ggplot(aes(x = Variable, y = Importance)) +
+  geom_col() +
+  coord_flip() +
+  labs(
+    title = "Top 15 Variable Importance Scores",
+    x = "Predictor",
+    y = "Importance"
+  ) +
+  theme_minimal()
+```
+
+The most important predictor by a large margin is determined to be `curbside_inventory`, with it being well ahead of every other variable on this plot. The obvious analysis is that the number of legal curbside spaces is the strongest determinant of parking availability, which makes sense because you can only park if there is an available curbside space. Next are several month variables (April, January, November), suggesting strong seasonal patterns in parking demand, and hour-based predictors (13:00 and 21:00), indicating that parking availability varies significantly by time of day, likely reflecting daily activity cycles. Location seems to not be that important of a variable, probably because Isla Vista is usually over occupied everywhere for parking. The only street variable in the top 15 most influential variables is Camino Majorca, which places fourth. This street is the street the farthest away from UCSB, and only has residential spaces on one side of it, a park connecting to the beach on the other, so it is very expected it would not be as occupied.
+
+This is interesting because the correlation heatmap earlier in the report showed essentially no relationship between curbside inventory and occupancy rate with a correlation of 0.014. This brings up the question of why this is the case considering `curbside_inventory` is the most important predictor. A likely explanation is the importance measure itself. This plot uses `importance = "impurity"`, which scores a predictor by how much it reduces node impurity across the forest. This measure is biased toward continuous and high-cardinality variables, because a continuous variable offers many possible split points and so gets selected more often, accumulating more total impurity reduction whether or not it carries more signal. In this recipe `curbside_inventory` is the only numeric predictor; every other column is a 0/1 dummy with exactly one possible split. It was competing on an uneven field.
+
+To check this, I refit the same model with `importance = "permutation"`, which instead measures how much predictive performance degrades when a predictor's values are randomly shuffled. That measure does not share the bias toward continuous variables.
+
+```{r rf-permutation-importance, message=FALSE, warning=FALSE}
+rf_perm_model <- rand_forest(
+  mtry  = best_rf_params$mtry,
+  min_n = best_rf_params$min_n,
+  trees = best_rf_params$trees
+) %>%
+  set_engine("ranger", importance = "permutation") %>%
+  set_mode("classification")
+
+rf_perm_fit <- workflow() %>%
+  add_model(rf_perm_model) %>%
+  add_recipe(parking_recipe) %>%
+  fit(data = parking_train)
+
+rf_perm_importance <- vip::vi(extract_fit_engine(rf_perm_fit))
+
+# Where curbside_inventory lands under each measure
+tibble::tibble(
+  Measure = c("Impurity", "Permutation"),
+  `Rank of curbside_inventory` = c(
+    which(rf_importance$Variable == "curbside_inventory"),
+    which(rf_perm_importance$Variable == "curbside_inventory")
+  ),
+  `Out of` = c(nrow(rf_importance), nrow(rf_perm_importance))
+) %>%
+  knitr::kable(caption = "Curbside inventory's importance rank under two measures")
+```
+
+```{r rf-permutation-plot, message=FALSE, warning=FALSE}
+rf_perm_importance %>%
+  slice_max(order_by = Importance, n = 10) %>%
+  mutate(
+    Variable = case_when(
+      grepl("^month_", Variable) ~ month.abb[as.numeric(sub("month_", "", Variable))],
+      grepl("^hour_X", Variable) ~ paste0(as.numeric(sub("hour_X", "", Variable)), ":00"),
+      TRUE ~ Variable
+    ),
+    Variable = reorder(Variable, Importance)
+  ) %>%
+  ggplot(aes(x = Variable, y = Importance)) +
+  geom_col() +
+  coord_flip() +
+  labs(
+    title = "Top 10 Predictors by Permutation Importance",
+    x = "Predictor",
+    y = "Decrease in performance when shuffled"
+  ) +
+  theme_minimal()
+```
+
+We can see that the ranking of predictor importance changes significantly. `curbside_inventory` falls from first to seventh, and the top of the list is taken over by month indicators.
+
+This means that it is seasonality instead of supply causing the most impact to the model, which fits the monthly pattern seen in the EDA where July and December behave differently from the academic year. This is also interesting because this is also the least useful. Although these months are doing the most work in influencing the model, they are also the months least likely this tool would be used for. This is because if spaces are obviously free over break when lots of people are gone, you wouldn't need to use a parking predictor to tell you so. Curbside inventory still matters, but "most important by a large margin" was a property of how importance was measured rather than of parking in Isla Vista.
+
+Overall, the model relies on a combination of supply (curbside inventory), temporal factors (month and hour), and spatial variation (street location) to predict parking availability, highlighting that parking demand is influenced by both when and where observations occur.
+
+One caveat on the street result, which turned out to matter a great deal later. The recipe applies `step_other(street, threshold = 0.01)`, which collapses any street appearing in fewer than 1% of rows into a single `other` category. At 18,163 observations that threshold is about 182 rows, and of the 108 block-and-street locations in the cleaned data only **28 clear it**. The remaining **80 are pooled into one bucket**, together accounting for roughly 49% of all observations.
+
+So the model never saw most individual streets as themselves. The conclusion that "location is not that important" is therefore at least partly a conclusion about the recipe rather than about Isla Vista. See the update section at the end of this report, where removing this step produced the single largest gain in model performance.
+
+# Applying the Model to Real-Life
+
+Now lets test our model on some new data! I will apply it to new observations representing different parking conditions and examine the predicted outcomes.
+
+## Example Scenario:
+
+Say it's Thursday March 21st, the week of your finals, and you've been studying all day and now it is 7:00 pm and you really want to get dinner. You want something fast and easy so you decide to drive to downtown Isla Vista, an area in the 65 block, to grab a bite to eat. Where should you park? Lets check the probability a space is available on a few streets in that area.
+
+```{r}
+example_streets <- c(
+  "65 PARDALL RD",
+  "65 CORDOBA RD",
+  "65 MADRID RD",
+  "65 SEGOVIA RD"
+)
+
+inventory_lookup <- parking_data %>%
+  group_by(street) %>%
+  summarise(
+    curbside_inventory = as.integer(round(mean(curbside_inventory, na.rm = TRUE))),
+    .groups = "drop"
+  )
+
+example_scenario <- tibble(
+  street = example_streets,
+  hour = 19,
+  day_of_week = "Thu",
+  month = "Mar"
+) %>%
+  left_join(inventory_lookup, by = "street") %>%
+  mutate(
+    street = as.character(street),
+    hour = factor(hour, levels = sort(unique(parking_train$hour))),
+    day_of_week = factor(
+      day_of_week,
+      levels = levels(parking_train$day_of_week),
+      ordered = is.ordered(parking_train$day_of_week)
+    ),
+    month = factor(
+      month,
+      levels = levels(parking_train$month),
+      ordered = is.ordered(parking_train$month)
+    ),
+    curbside_inventory = as.integer(curbside_inventory)
+  )
+
+scenario_results <- example_scenario %>%
+  bind_cols(predict(final_rf_fit, new_data = example_scenario, type = "prob")) %>%
+  arrange(desc(.pred_yes))
+
+scenario_results
+```
+
+To find these probabilities, I had the model for each street observe curbside inventory from the data and estimated the probability that parking would be available. The results suggest that 65 Madrid Rd has the highest predicted probability of parking availability (0.57), followed by 65 Pardall Rd (0.46), 65 Cordoba Rd (0.42), and 65 Segovia Rd (0.30). This shows that even within the same general area and time period, the model captures meaningful street-level differences in expected parking availability.
+
+These specific results make a lot of sense because as the streets get more residential Madrid-\> Pardall -\> Cordoba -\> Segovia, the probability of finding a parking spot is less and less which would be expected because around 7:00 PM, many residents are home, so more residential streets tend to be more fully occupied.
+
+I used Thursday for this scenario because the dataset contains only Tuesdays, Thursdays and Saturdays, but `day_of_week` was built with `wday(label = TRUE)`, which carries all seven levels whether or not they were observed. This means a prediction for Monday would still run without error even though the Monday indicator has no training data behind it, which would mean the actual day of the week wouldn't contribute anything. Thursday is not only a real weekday in the data but also the best represented of the three, with 6,752 observations against Tuesday's 2,631, so the day genuinely informs the prediction here.
+
+# Conclusion
+
+As I started this project by saying, finding parking is a very non-enjoyable, yet common task in Isla Vista. I am happy to say that due to my model's success, now we know the key locations/times/days it would be just a little easier.
+
+After I fit my several models to the data set, it was the random forest model that performed the best at predicting whether a parking space would be available. This is likely because parking availability depends on complex, nonlinear interactions between variables such as street location, time of day, day of the week, and curbside inventory. Unlike simpler models, random forest is able to capture these interactions and patterns without relying on strict linear assumptions, leading to better predictive performance. The other models I fitted to the data, logistic regression and the decision tree model, both which are more simpler models, were less effective. This is likely because these models both assume that there are more linear relationships between predictors and the outcome. That fact leads to easier interpretation but something like parking patterns has such variability between how predictors interact so a more complicated model is needed.
+
+After choosing the random forest model as the best one we were able to meaningfully determine that parking availability significantly varies across streets and times, even within the same general area. The probability of actually finding a space however is still always quite low, but that is expected because Isla Vista is in a parking crisis.
+
+Some limitations of this study is that the dataset is observational and may not capture all factors influencing parking availability, such as special events, weather conditions, or time/day restrictions. The data was also only collected on Tuesdays, Thursdays, and Saturdays, and there were some times of day that were barely collected such as 9:00 am only with four observations. These restrictions limit the model's ability to generalize to other days of the week or underrepresented time periods. Future data collection work could be more intensive in capturing more observations and on those missing days/times, but that would also take a lot of resources.
+
+To put the accuracy figure in context, the classes here are close to balanced - about 51% of observations fall on the unavailable side of the 0.9 cutoff - so a model that simply guessed the more common outcome every time would be right about 51% of the time. The random forest model is able to improve on this baseline by roughly 20 points with a 71.6% accuracy on held-out data. This is a true, significant improvement, but there is still much chance for the model to be confidently wrong often enough that when presenting this data it could be better to rank streets' odds against each other instead of promising a singular street will have a space.
+
+A way I would love to extend this project would be to develop a public-facing app or website based on this model with that ranking system. Similar to the scenario analysis presented, users could input a specific day, time, month, and location to receive an estimated probability of finding parking on selected streets. While this would not increase the actual number of available parking spaces, it could help users reduce their time circling blocks by making their decision on where to look more informed. In this way, the tool could also improve the perceived availability of parking by guiding users toward streets with higher likelihoods of open spaces.
+
+Overall, this project was able to demonstrate not only the intricacies of parking prediction but how statistical learning models can be applied to real-world urban challenges. Through modeling parking availability, insights could be found about how different spatial and temporal factors influence congestion in Isla Vista. This highlights more broadly how there is much potential for data-driven tools to improve everyday decision-making and contribute to more efficient and user-friendly urban systems. I would say good luck getting that parking spot, but maybe instead of luck you just need this machine learning model!
+
+# Update: From Model to Deployed Tool
+
+*This section was added after the report was originally written. Everything above documents the model as it was first built; this section records what happened to it afterward and what I found wrong with it along the way.*
+
+In the conclusion I proposed an extension to my model, that being "a public-facing app or website based on this model", and it is now built! It is live at [ivpark.org](https://ivpark.org) and is featured on the Isla Vista Community Services District website under transportation resources. A user selects a month, weekday or weekend, and a time of day, and the tool ranks Isla Vista streets from best bet to worst, with a map.
+
+I used R Shiny to create this tool because it allows you to build an interactive web app with R, so the model could easily be moved from this analysis without rebuilding it in another language. In this, I defined all of the display features, including an interactive map in Leaflet that draws the same block face geometries used for the distance features above, colored by the predicted probability for whatever month, day type and hour someone picks. It is now very easy to use, and you can access it from anywhere, most importantly on your phone before looking for a parking spot.
+
+While I built this, I found some problems in the original model due to testing a lot of scenarios, and updated the model accordingly.
+
+## What was wrong with the original model
+
+**The street predictor was being thrown away.** Originally any street that did not appear often enough in the data was lumped into a single "other" category, which turned out to be most of them, as described in the variable importance section above. I removed this, which was `step_other()`, causing the model to see each street individually, and therefore producing the largest improvement to accuracy of any change made.
+
+**The tuning grid was too narrow.** I mentioned in the report this was a limitation of my project, so I instead widened the tuning range to find that indeed the optimum was far outside the original range at `mtry = 90`. This makes sense because when streets were no longer collapsed into each other, the recipe produces 142 predictors instead of 60, and sampling only 5 of them at each split is far too few.
+
+**Geographic position was available but unused.** I originally didn't include geographic position (the `WKT` column) because I was unfamiliar with how to translate this into code. I have since learned how to use it, which I did by taking the centroid of each block face to give a coordinate, then using that to calculate the distance to campus and to the Pardall Road commercial corridor. Once I added these two features there was much more accuracy because the model could learn how streets were related to each other, rather than treating every street as unrelated.
+
+## What the deployed model looks like
+
+Fixing all of those problems led to the deployed model differing from the one above in three key ways: no `step_other`, two geographic features added, and a much higher `mtry` once the streets are no longer collapsed.
+
+The recipe was rebuilt from scratch to show the impact. The geographic features are derived from the `WKT` column dropped earlier in the report: each block face's LineString is reduced to a centroid, and from that a straight-line distance to campus and to the Pardall Road commercial corridor.
+
+```{r deployed-rebuild, message=FALSE, warning=FALSE}
+# Block-face centroids, parsed back out of the WKT column
+wkt_raw <- read.csv("parking_data.csv", stringsAsFactors = FALSE) %>%
+  filter(curbside_inventory > 0) %>%
+  mutate(street = str_trim(street)) %>%
+  left_join(lookup_table, by = "street") %>%
+  filter(!is.na(street_new))
+
+centroid <- function(w) {
+  n <- as.numeric(unlist(regmatches(w, gregexpr("-?[0-9]+[.]?[0-9]*", w))))
+  c(mean(n[seq(1, length(n), 2)]), mean(n[seq(2, length(n), 2)]))
+}
+coords <- t(vapply(wkt_raw$WKT, centroid, numeric(2)))
+
+street_coords <- tibble(
+  street = wkt_raw$street_new, lon = coords[, 1], lat = coords[, 2]
+) %>%
+  group_by(street) %>%
+  summarise(lon = mean(lon), lat = mean(lat), .groups = "drop")
+
+# Straight-line distance in km to two reference points in Isla Vista
+CAMPUS  <- c(-119.8489, 34.4133)   # UCSB main campus
+PARDALL <- c(-119.8607, 34.4128)   # Pardall Rd commercial corridor
+dist_km <- function(lon, lat, ref) {
+  sqrt(((lon - ref[1]) * cos(ref[2] * pi / 180) * 111.32)^2 +
+       ((lat - ref[2]) * 110.57)^2)
+}
+
+deployed_data <- parking_data %>%
+  left_join(street_coords, by = "street") %>%
+  mutate(
+    d_campus  = dist_km(lon, lat, CAMPUS),
+    d_pardall = dist_km(lon, lat, PARDALL)
+  ) %>%
+  select(street, hour, day_of_week, month, curbside_inventory,
+         d_campus, d_pardall, parking_available)
+
+# Same split, no step_other, tuned settings from the deployed model
+set.seed(131)
+deployed_split <- initial_split(deployed_data, prop = 0.75,
+                                strata = parking_available)
+deployed_train <- training(deployed_split)
+deployed_test  <- testing(deployed_split)
+
+deployed_recipe <- recipe(parking_available ~ ., data = deployed_train) %>%
+  step_dummy(all_nominal_predictors())
+
+set.seed(131)
+deployed_fit <- workflow() %>%
+  add_model(rand_forest(mtry = 90, min_n = 20, trees = 466) %>%
+              set_engine("ranger") %>% set_mode("classification")) %>%
+  add_recipe(deployed_recipe) %>%
+  fit(data = deployed_train)
+
+deployed_preds <- predict(deployed_fit, deployed_test, type = "prob") %>%
+  bind_cols(predict(deployed_fit, deployed_test, type = "class")) %>%
+  bind_cols(deployed_test %>% select(parking_available))
+
+deployed_acc <- accuracy(deployed_preds, parking_available, .pred_class)$.estimate
+deployed_auc <- roc_auc(deployed_preds, parking_available, .pred_yes,
+                        event_level = "second")$.estimate
+n_deployed_predictors <- ncol(bake(prep(deployed_recipe), new_data = NULL)) - 1
+```
+
+| | Original (this report) | Deployed |
+|---|---|---|
+| `step_other` on street | yes, threshold 0.01 | removed |
+| Geographic features | none | `d_campus`, `d_pardall` |
+| `mtry` | 5 | 90 |
+| `min_n` | 2 | 20 |
+| `trees` | 466 | 466 |
+| Predictors after dummying | `r nrow(rf_importance)` | `r n_deployed_predictors` |
+| Held-out accuracy | 71.6% | `r paste0(round(100 * deployed_acc, 1), "%")` |
+| Held-out ROC AUC | 0.796 | `r round(deployed_auc, 3)` |
+
+Rebuilding the recipe gives a held-out accuracy of `r paste0(round(100 * deployed_acc, 1), "%")`, up from 71.6%. The larger gain is in ROC AUC, rising from 0.796 to `r round(deployed_auc, 3)` — which matters more here, since ROC AUC is the metric the models were selected on in the first place.
+
+Calibration was checked separately and holds up: predicted availability rates track observed rates within about three percentage points across the full range, and no street is predicted above 80% availability while historically sitting below 50%. Calibration matters more than raw accuracy for this application, since the output shown to users is a probability rather than a yes/no label.
+
+## What changed in how the model is presented
+
+After fixing the model, and finishing creating the tool, there are two key new framing decisions that are represented.
+
+**The model ranks rather than promises.** As stated in my conclusion, ranking would likely lead to more informative results due to making a confident claim about a single street still being misleading at `r paste0(round(100 * deployed_acc, 1), "%")` accuracy, even with a 51% baseline. The tool does this ranking system exactly, presenting a ranked list of streets with probabilities attached as well as showing this color coded on the map, representing an honest representation of what a model at this accuracy can support.
+
+**The model asks for weekday or weekend, not a named day.** This decision was made to simplify the experience for residents, but also turned out to solve a statistical problem. As we saw in the example scenario section above, the data contains only Tuesdays, Thursdays and Saturdays, but the original model would still accept a Monday it had never seen without fail. Collapsing all of these inputs instead into a weekday or weekend allows the user to stay in the range the model actually has evidence for.
+
+This is also where the `weekend` indicator from earlier in the report finally was able to be used. It was created back in the data preparation step, on the reasoning that weekday and weekend patterns should differ sharply in a college town that only has class during the week, but it was left out of the original model because `day_of_week` already carried that distinction across the three days in the data. In the deployed tool the relationship reverses. Weekday versus weekend is what the user actually chooses, so the coarser split is the one doing the work and the named day is what gets hidden.
+
+# Sources
+
+Isla Vista Community Services District. (n.d.). Isla Vista parking study. <https://islavistacsd.ca.gov/isla-vista-parking-study>  

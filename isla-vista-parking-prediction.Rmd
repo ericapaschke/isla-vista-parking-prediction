@@ -1,6 +1,5 @@
 ---
 title: "Predicting Probability of Parking Availability in Isla Vista"
-subtitle: "PSTAT 131 Final Project"
 author: "Erica Paschke"
 date: "2026-02-20"
 output:
